@@ -1,0 +1,825 @@
+<?php
+ini_set('display_errors', 1);
+error_reporting(E_ALL);
+session_start();
+if (!isset($_SESSION['user'])) {
+    header('Location: login.php');
+    exit;
+}
+$user    = $_SESSION['user'];
+$canEdit = $user['role'] === 'admin';
+
+if (function_exists('apcu_clear_cache')) apcu_clear_cache();
+
+$pdo = new PDO(
+    "mysql:host=localhost;dbname=z3rx_elections;charset=utf8mb4",
+    "z3rx_pearlbrands",
+    "Pb@C0ntab02024",
+    [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_PERSISTENT         => true,
+    ]
+);
+
+$displayCols = [
+    'رقم الناخب','الاسم','الشهرة','اسم الاب','اسم الام','تاريخ الولادة',
+    'المذهب الشخصي','الجنس','رقم السجل','مذهب السجل',
+    'البلدة أو الحي','القضاء','المحافظة','الدائرة',
+    'العنوان','منطقة السكن','حي السكن','رقم الهاتف','المرجع','التوجه السياسي',
+    'الدور','مناصر','ملاحظات مناصر','الإقامة','تمت الزيارة','مكان الزيارة'
+];
+$searchFields = [
+    'رقم الناخب','الاسم','الشهرة','اسم الاب','اسم الام','رقم السجل',
+    'العنوان','منطقة السكن','حي السكن','رقم الهاتف'
+];
+
+$politicalValues = ['تيار المستقبل','فيصل كرامي','الحراك المدني','نجيب ميقاتي','غسان الجسر','جماعة اسلامية'];
+$roles = [
+    'المنسقين','المندوب الثابت','المندوب الجوال الداخلي','المندوب الجوال الخارجي – دون 21',
+    'رئيس مركز الاقتراع','نائب رئيس المركز','المعرف (المسؤول)','مندوب العائلة',
+    'المرجع الشعبي','رئيس مكتب','نائب رئيس مركز','مسؤول الأكل بالمنطقة',
+    'مسؤول المواصلات','مندوبين مركز الاتصال',
+];
+
+$dateCols = [];
+foreach ($pdo->query("SHOW COLUMNS FROM الناخبون") as $col) {
+    if (stripos($col['Type'], 'date') !== false) {
+        $dateCols[] = $col['Field'];
+    }
+}
+$colsInDB = array_column($pdo->query("SHOW COLUMNS FROM الناخبون")->fetchAll(), 'Field');
+$missingCols = array_diff($displayCols, $colsInDB);
+
+if (function_exists('apcu_fetch') && ($dropdownOptions = apcu_fetch('dd_opts')) !== false) {
+} else {
+    $dropdownOptions = [];
+    $dropdownCols = array_diff($displayCols, $searchFields, ['التوجه السياسي','الدور','مناصر','ملاحظات مناصر','الإقامة','تمت الزيارة','مكان الزيارة']);
+    foreach ($dropdownCols as $col) {
+        $stmt = $pdo->prepare("SELECT DISTINCT `$col` FROM `الناخبون` ORDER BY `$col` LIMIT 500");
+        $stmt->execute();
+        $raw = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        $dropdownOptions[$col] = array_values(array_filter($raw, fn($v)=>$v!==null && $v!=='' && $v!=='0000-00-00'));
+    }
+    if (function_exists('apcu_store')) apcu_store('dd_opts', $dropdownOptions, 3600);
+}
+
+if (isset($_GET['filter_options'])) {
+    $f   = json_decode($_POST['filters'] ?? '{}', true);
+    $out = [];
+    foreach ($displayCols as $col) {
+        $w = $p = [];
+        foreach ($displayCols as $c) {
+            if ($c === $col || empty($f[$c])) continue;
+            if (in_array($c, $dateCols, true) && in_array($f[$c], ['', '0000-00-00'], true)) continue;
+            $w[] = "`$c` = ?";
+            $p[] = $f[$c];
+        }
+        $sql = "SELECT DISTINCT `$col` FROM `الناخبون`".($w ? " WHERE ".implode(" AND ", $w) : "")." ORDER BY `$col` LIMIT 300";
+        $st = $pdo->prepare($sql);
+        $st->execute($p);
+        $d = $st->fetchAll(PDO::FETCH_COLUMN);
+        $out[$col] = array_values(array_filter($d, fn($v)=>$v!==null&&$v!==''&&$v!=='0000-00-00'));
+    }
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($out);
+    exit;
+}
+
+if (isset($_GET['get_row'])) {
+    $st = $pdo->prepare("SELECT * FROM `الناخبون` WHERE `رقم الناخب` = ?");
+    $st->execute([ intval($_GET['id']) ]);
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode($st->fetch());
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['popup_submit'])) {
+    $id     = intval($_POST['id'] ?? 0);
+    $fields = $params = [];
+    foreach ($displayCols as $col) {
+        $key = $col;
+        $altKey = str_replace(' ', '_', $col);
+        $value = null;
+        if (isset($_POST[$key])) {
+            $value = $_POST[$key];
+        } elseif (isset($_POST[$altKey])) {
+            $value = $_POST[$altKey];
+        } else {
+            if (in_array($col, ['مناصر','الإقامة','تمت الزيارة'], true)) {
+                $fields[] = "`$col` = ?";
+                $params[] = 0;
+            }
+            continue;
+        }
+        if (in_array($col, $dateCols, true) && $value === '') {
+            $fields[] = "`$col` = NULL";
+        } else {
+            if (in_array($col, ['مناصر','الإقامة','تمت الزيارة'], true)) $value = ($value == '1' ? 1 : 0);
+            $fields[] = "`$col` = ?";
+            $params[] = $value;
+        }
+    }
+    $params[] = $id;
+    $sql = "UPDATE `الناخبون` SET ".implode(', ',$fields)." WHERE `رقم الناخب` = ?";
+    $pdo->prepare($sql)->execute($params);
+    header("Location: ".$_SERVER['PHP_SELF']."?".$_SERVER['QUERY_STRING']);
+    exit;
+}
+
+function colKey($c){ return 'col_' . md5($c); }
+function normalizeToken($t) { return str_replace(['أ','إ','آ','ة','ى'], ['ا','ا','ا','ه','ي'], trim($t)); }
+
+$filters = $where = $params = [];
+foreach ($displayCols as $col) {
+    $k = colKey($col);
+    $val = $_GET[$k] ?? '';
+    $filters[$col] = $val;
+    if ($val === '') continue;
+
+    if ($col === 'الاسم') {
+        $tokens = preg_split('/\s+/', $val);
+        foreach ($tokens as $tok) {
+            $tok = normalizeToken($tok);
+            $sub = [];
+            foreach (['الاسم','الشهرة','اسم الاب','اسم الام'] as $nc) {
+                $sub[] = "REPLACE(REPLACE(REPLACE(REPLACE(`$nc`,'أ','ا'),'إ','ا'),'ة','ه'),'ى','ي') LIKE ?";
+                $params[] = "%{$tok}%";
+            }
+            $where[] = '(' . implode(' OR ', $sub) . ')';
+        }
+    }
+    elseif ($col === 'رقم السجل') {
+        $where[] = "`$col` = ?";
+        $params[] = $val;
+    }
+    elseif (in_array($col, $searchFields, true)) {
+        $tok = normalizeToken($val);
+        $where[]  = "REPLACE(`$col`,'ة','ه') LIKE ?";
+        $params[] = "%{$tok}%";
+    }
+    elseif (in_array($col, $dateCols, true) && $val === '0000-00-00') {
+        continue;
+    }
+    elseif (in_array($col, ['مناصر','تمت الزيارة'], true)) {
+        if ($val==='1' || $val==='0') {
+            $where[] = "`$col` = ?";
+            $params[] = $val;
+        }
+    }
+    elseif ($col==='الإقامة') {
+        if ($val==='1') $where[] = "`$col` = 1";
+    }
+    else {
+        $where[] = "`$col` = ?";
+        $params[] = $val;
+    }
+}
+
+$showFamily = isset($_GET['show_family'], $_GET['id']);
+$familyRows = [];
+if ($showFamily) {
+    $id   = intval($_GET['id']);
+    $stmt = $pdo->prepare("SELECT * FROM `الناخبون` WHERE `رقم الناخب` = ? LIMIT 1");
+    $stmt->execute([$id]);
+    $input = $stmt->fetch();
+    if ($input) {
+        $familyRows[] = ['__type'=>'person','data'=>$input];
+        $childStmt = $pdo->prepare("SELECT * FROM `الناخبون` WHERE `اسم الاب` = ? AND `الشهرة` = ? AND `رقم السجل` = ?");
+        $childStmt->execute([$input['الاسم'],$input['الشهرة'],$input['رقم السجل']]);
+        $kids = $childStmt->fetchAll();
+        $grouped = [];
+        foreach ($kids as $k) { $wife = $k['اسم الام'] ?: '(غير معروف)'; $grouped[$wife][] = $k; }
+        foreach ($grouped as $wifeName => $children) {
+            $familyRows[] = ['__type'=>'wife','name'=>$wifeName];
+            foreach ($children as $child) $familyRows[] = ['__type'=>'child','data'=>$child];
+        }
+    }
+    $showTable  = false; $data = []; $numResults = 0;
+} else {
+    $showTable = !empty($where);
+    $whereSQL  = $showTable ? 'WHERE '.implode(' AND ', $where) : '';
+    $countSt = $pdo->prepare("SELECT COUNT(*) FROM `الناخبون` $whereSQL");
+    $countSt->execute($params);
+    $totalResults = (int)$countSt->fetchColumn();
+    $page    = max(1,(int)($_GET['page']??1));
+    $perPage = 500;
+    $offset  = ($page-1)*$perPage;
+    $sql     = "SELECT * FROM `الناخبون` $whereSQL LIMIT $perPage OFFSET $offset";
+    $st      = $pdo->prepare($sql);
+    $st->execute($params);
+    $data       = $showTable ? $st->fetchAll() : [];
+    $numResults = $showTable ? $totalResults : 0;
+}
+?>
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>إدارة الناخبين</title>
+  <style>
+* { box-sizing: border-box; margin:0; padding:0 }
+html, body { background:#f7f8fb; font-family:'Cairo',sans-serif; min-height:100vh }
+header{
+  position:fixed;top:0;right:0;width:100%;background:#fff;color:#24315c;
+  display:flex;justify-content:space-between;padding:13px 30px;
+  box-shadow:0 1px 2px rgba(0,0,0,.05);z-index:100
+}
+header form button{background:#3164d3;color:#fff;border:none;padding:7px 20px;border-radius:2px;cursor:pointer;transition:.2s}
+header form button:hover{background:#24315c}
+.error-bar{background:#d94444;color:#fff;padding:10px;border-radius:3px;text-align:center;font-weight:700;margin:70px 15px 15px}
+.action-bar{margin:70px 15px 10px;display:flex;gap:10px;flex-wrap:wrap}
+.action-bar button{background:#3164d3;color:#fff;border:none;padding:8px 25px;border-radius:2px;cursor:pointer;transition:.2s}
+.action-bar button:hover{background:#24315c}
+.reset-btn{background:#f2f4f8;color:#24315c;border:1px solid #d5dbe6}
+.reset-btn:hover{background:#e7e9f2}
+.counts-bar{margin:10px 15px;font-weight:600;color:#24315c}
+.filters-container{
+  display:flex;flex-wrap:wrap;gap:15px;background:#fff;
+  padding:15px;border-radius:4px;box-shadow:0 1px 6px rgba(0,0,0,.1);margin:0 15px
+}
+.filter-box{display:flex;flex-direction:column}
+.filter-box label{margin-bottom:5px;font-weight:700;color:#24315c}
+.filter-input,.filter-select{
+  padding:7px 10px;border:1.5px solid #d5dbe6;border-radius:2px;outline:none;transition:.13s
+}
+.filter-input:focus,.filter-select:focus{border-color:#3164d3;background:#f2f8fc}
+
+.table-container{margin:10px 15px;overflow-x:auto;background:#fff;border-radius:4px;box-shadow:0 1px 6px rgba(0,0,0,.1);max-height:75vh}
+table{width:100%;border-collapse:collapse}
+th,td{padding:12px;text-align:center;border-bottom:1px solid #e3e7ef;font-size:15px}
+th{background:#f7f8fb;position:sticky;top:0;z-index:2;font-weight:700;color:#24315c}
+tr:nth-child(even) td{background:#f7f8fb}
+tr:hover td{background:#e7e9f2}
+.supporter-row td { background:#e3f1ff!important; color:#2264a5!important; font-weight:700; }
+.family-btn {
+  margin-right:4px;background:#ffe88d;color:#24315c;
+  border:1.2px solid #bdb76b;border-radius:2.5px;
+  font-size: 15px;padding: 7px 17px;font-weight:700;cursor:pointer;transition: background 0.14s;
+}
+.family-btn:hover { background: #fff3cd; }
+.family-back-btn {
+  margin: 18px 0 8px 0;background: #ffe88d;color: #726600;font-weight: bold;
+  border: 1.5px solid #ffe88d;border-radius: 3px;padding: 8px 28px;cursor: pointer;font-size: 17px;letter-spacing: .01em;
+  transition: background 0.15s;float:right;
+}
+.family-back-btn:hover { background: #fff3cd; }
+.family-wife-table-row td {
+  background: #fff3cd !important;
+  color: #ad7b02 !important;
+  font-weight: bold;
+}
+
+.done-btn {
+  background: linear-gradient(90deg, #3f7bdc 60%, #3164d3 100%);
+  color: #fff;
+  border: none;
+  border-radius: 0px;
+  padding: 9px 26px;
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  outline: none;
+  margin: 2px 0;
+  letter-spacing: 0.01em;
+}
+.done-btn:hover { background: #29d186; color: #24315c; border-color: #218a54; }
+
+#popup-bg {
+  display: none;
+  position: fixed;
+  top: 0; left: 0;
+  width: 100vw; height: 100vh;
+  background: rgba(49, 100, 211, 0.10);
+  align-items: center; justify-content: center;
+  z-index: 2000;
+}
+#popup-edit-box {
+  background: #fff;
+  border: 2.5px solid #3164d3;
+  border-radius: 7px;
+  min-width: 380px;
+  max-width: 460px;
+  padding: 22px 22px 16px 22px;
+  box-shadow: 0 2px 12px rgba(36,49,92,0.11);
+  position: relative;
+  font-family: 'Cairo', Arial, sans-serif;
+}
+#popup-close {
+  position: absolute;
+  top: 8px; left: 10px;
+  background: none;
+  border: none;
+  font-size: 1.6rem;
+  color: #888;
+  cursor: pointer;
+  padding: 0;
+}
+#popup-close:hover { color: #3164d3; }
+.popup-form-header {
+  font-size: 1.18rem;
+  font-weight: bold;
+  color: #24315c;
+  text-align: center;
+  margin-bottom: 16px;
+  letter-spacing: 0.01em;
+  border-bottom: 1.5px solid #e6e9f2;
+  padding-bottom: 8px;
+}
+
+
+
+
+
+
+/* ------ POPUP 3 FIELDS PER ROW ------ */
+.popup-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.popup-row-3 {
+  display: flex;
+  gap: 18px;
+  margin-bottom: 0.5em;
+}
+@media (max-width: 950px) {
+  .popup-row-3 { flex-direction: column; gap: 0; }
+}
+.popup-field {
+    flex: 1 1 0;
+    display: flex;
+    min-width: 0;
+    margin-bottom: 0;
+    padding-left: 2px;
+    padding-right: 2px;
+    flex-direction: column !important;
+}
+.popup-form-grid label {
+  font-weight: 700;
+  color: #24315c;
+  font-size: 1.01em;
+  margin-bottom: 2px;
+  width: 100%;
+  text-align: right;
+}
+.popup-form-grid input,
+.popup-form-grid select,
+.popup-form-grid textarea {
+  width: 100%;
+  min-height: 34px;
+  background: #f7f8fb;
+  border: 1.1px solid #b3bedc;
+  border-radius: 4px;
+  font-size: 1em;
+  padding: 6px 8px;
+  color: #24315c;
+  margin-bottom: 3px;
+  font-family: inherit;
+  transition: border-color 0.13s, background 0.12s;
+}
+.popup-form-grid input:focus,
+.popup-form-grid select:focus,
+.popup-form-grid textarea:focus {
+  border-color: #3164d3;
+  background: #e7f1ff;
+}
+
+.popup-edit-btns {
+  margin-top: 18px;
+  display: flex;
+  flex-direction: row;
+  justify-content: center;
+  gap: 28px;
+}
+.popup-edit-btns button[type="submit"],
+.popup-edit-btns button[type="button"] {
+  min-width: 120px;
+  min-height: 44px;
+  background: #3164d3;
+  color: #fff;
+  border: 2px solid #24315c;
+  border-radius: 2.5px;
+  font-size: 1.15em;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  box-shadow: none;
+  margin: 0 6px;
+  transition: background 0.14s, color 0.14s, border 0.13s;
+}
+.popup-edit-btns button[type="submit"]:hover {
+  background: #29d186;
+  color: #24315c;
+  border-color: #218a54;
+}
+.popup-edit-btns button[type="button"] {
+  background: #f4f7fa;
+  color: #24315c;
+  border-color: #b3bedc;
+}
+.popup-edit-btns button[type="button"]:hover {
+  background: #e5ecfa;
+  color: #3164d3;
+  border-color: #3164d3;
+}
+
+
+#popup-supporter {
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      min-height: 16px;
+      max-width: 16px;
+      max-height: 16px;
+    }
+    #popup-residency {
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      min-height: 16px;
+      max-width: 16px;
+      max-height: 16px;
+    }
+    #popup-visited{
+      width: 16px;
+      height: 16px;
+      min-width: 16px;
+      min-height: 16px;
+      max-width: 16px;
+      max-height: 16px;  }
+      
+      
+      .popup-checkbox-small {
+  width: 18px !important;
+  height: 18px !important;
+  min-width: 18px !important;
+  min-height: 18px !important;
+  max-width: 18px !important;
+  max-height: 18px !important;
+  margin-top: 12px;
+  margin-bottom: 0;
+  accent-color: #3164d3; /* modern browsers, optional for style */
+}
+
+
+  </style>
+</head>
+<body>
+<header>
+    <div style="display:flex;align-items:center;gap:18px">
+      <span>👤 <?=htmlspecialchars($user['username'])?> (<?=$user['role']?>)</span>
+      <a href="manage_elections.php" style="background:#218a54;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #218a54">
+        إدارة الناخبين
+      </a>
+      <a href="supporters.php" style="background:#009688;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #009688">
+        إدارة المناصرين
+      </a>
+      <a href="ref_manager.php" style="background:#ffc146;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #ffc146">
+        إدارة المرجع
+      </a>
+      <a href="manage_dawr.php" style="background:#43cc5e;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #29d186">
+        إدارة المندوبين
+      </a>
+      <a href="/results/index.php" style="background:#314081;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #314081">
+        ادارة المرشحين
+      </a>
+      <a href="/results/results.php" style="background:#6f42c1;color:#fff;padding:7px 18px;border-radius:4px;font-weight:700;text-decoration:none;border:1.5px solid #6f42c1">
+        النتائج
+      </a>
+    </div>
+    <form action="logout.php" method="post"><button>تسجيل الخروج</button></form>
+</header>
+
+
+  <?php if ($missingCols): ?>
+    <div class="error-bar">❗ الأعمدة التالية غير موجودة في الجدول: <?=implode(', ',$missingCols)?></div>
+  <?php endif; ?>
+  <form id="filters" method="GET">
+    <div class="action-bar">
+      <button type="submit" onclick="runSearch(event)">بحث</button>
+
+      <button type="button" onclick="resetFilters()" class="reset-btn">مسح الفلاتر</button>
+      <button type="button" onclick="exportCSV()">تصدير CSV</button>
+    </div>
+    <div class="filters-container">
+      <?php foreach ($displayCols as $c):
+        if (in_array($c, ['ملاحظات مناصر','مكان الزيارة'], true)) continue;
+        $k = colKey($c);
+      ?>
+        <div class="filter-box">
+          <label><?=$c?></label>
+          <?php if (in_array($c, $searchFields, true)): ?>
+            <input type="text" name="<?=$k?>" class="filter-input main-filter" data-col="<?=$c?>" value="<?=htmlspecialchars($filters[$c])?>" placeholder="بحث…">
+          <?php elseif ($c==='التوجه السياسي'): ?>
+            <select name="<?=$k?>" class="filter-select main-filter" data-col="<?=$c?>">
+              <option value="">الكل</option>
+              <?php foreach($politicalValues as $pv): ?>
+                <option value="<?=$pv?>" <?=($filters[$c]===$pv?'selected':'')?>><?=$pv?></option>
+              <?php endforeach; ?>
+            </select>
+          <?php elseif ($c==='الدور'): ?>
+            <select name="<?=$k?>" class="filter-select main-filter" data-col="<?=$c?>">
+              <option value="">الكل</option>
+              <?php foreach($roles as $r): ?>
+                <option value="<?=$r?>" <?=($filters[$c]===$r?'selected':'')?>><?=$r?></option>
+              <?php endforeach; ?>
+            </select>
+          <?php elseif (in_array($c, ['مناصر','تمت الزيارة'], true)): ?>
+            <select name="<?=$k?>" class="filter-select main-filter" data-col="<?=$c?>">
+              <option value="">الكل</option>
+              <option value="1" <?=($filters[$c]==='1'?'selected':'')?>>نعم</option>
+              <option value="0" <?=($filters[$c]==='0'?'selected':'')?>>لا</option>
+            </select>
+          <?php elseif ($c==='الإقامة'): ?>
+            <select name="<?=$k?>" class="filter-select main-filter" data-col="<?=$c?>">
+              <option value="">الكل</option>
+              <option value="0" <?=($filters[$c]==='0'?'selected':'')?>>مقيم</option>
+              <option value="1" <?=($filters[$c]==='1'?'selected':'')?>>مغترب</option>
+            </select>
+          <?php else: ?>
+            <select name="<?=$k?>" class="filter-select main-filter" data-col="<?=$c?>">
+              <option value="">الكل</option>
+              <?php foreach($dropdownOptions[$c] ?? [] as $opt): ?>
+                <option value="<?=$opt?>" <?=($filters[$c]===$opt?'selected':'')?>><?=$opt?></option>
+              <?php endforeach; ?>
+            </select>
+          <?php endif; ?>
+        </div>
+      <?php endforeach; ?>
+    </div>
+    <div class="counts-bar">عدد النتائج: <?=$numResults?></div>
+    <div class="table-container">
+      <table>
+        <thead>
+          <tr>
+            <?php foreach($displayCols as $c): ?><th><?=$c?></th><?php endforeach; ?>
+            <th>إجراء</th>
+          </tr>
+        </thead>
+        <tbody>
+          <?php if ($showFamily): ?>
+            <?php foreach ($familyRows as $row): ?>
+              <?php if ($row['__type']==='person'): ?>
+                <tr class="supporter-row" data-id="<?=$row['data']['رقم الناخب']?>">
+                  <?php foreach($displayCols as $c): ?>
+                    <?php
+                      $val = $row['data'][$c] ?? '';
+                      if ($c==='العنوان') {
+                        $w = preg_split('/\s+/', trim($val));
+                        $tr = htmlspecialchars(implode(' ', array_slice($w,0,5)) . (count($w)>5?'...':''));
+                        echo "<td><span class=\"skn-cell\" data-full=\"".htmlspecialchars($val)."\">$tr</span></td>";
+                      } elseif (in_array($c,['مناصر','تمت الزيارة'])) {
+                        echo '<td>'.($val==1?'✔️':'').'</td>';
+                      } elseif ($c==='الإقامة') {
+                        echo '<td>'.($row['data']['الإقامة']==1?'مغترب':'مقيم').'</td>';
+                      } else {
+                        echo '<td>'.htmlspecialchars($val).'</td>';
+                      }
+                    ?>
+                  <?php endforeach; ?>
+                  <td>
+                    <button type="button" class="done-btn" onclick="openPopup(<?=$row['data']['رقم الناخب']?>)">تعديل / مراجعة</button>
+                    <form method="get" style="display:inline">
+                      <input type="hidden" name="show_family" value="1">
+                      <input type="hidden" name="id" value="<?=$row['data']['رقم الناخب']?>">
+                      <button type="submit" class="family-btn">العائلة</button>
+                    </form>
+                  </td>
+                </tr>
+              <?php elseif ($row['__type']==='wife'): ?>
+                <tr class="family-wife-table-row">
+                  <?php foreach ($displayCols as $c): ?>
+                    <?php if ($c === 'اسم الام'): ?>
+                      <td><?= htmlspecialchars($row['name']) ?></td>
+                    <?php else: ?>
+                      <td></td>
+                    <?php endif; ?>
+                  <?php endforeach; ?>
+                  <td></td>
+                </tr>
+              <?php else: /* child */ ?>
+                <tr data-id="<?=$row['data']['رقم الناخب']?>" class="<?=$row['data']['مناصر']==1?'supporter-row':''?>">
+                  <?php foreach($displayCols as $c): ?>
+                    <?php
+                      $val = $row['data'][$c] ?? '';
+                      if ($c==='العنوان') {
+                        $w = preg_split('/\s+/', trim($val));
+                        $tr = htmlspecialchars(implode(' ', array_slice($w,0,5)) . (count($w)>5?'...':''));
+                        echo "<td><span class=\"skn-cell\" data-full=\"".htmlspecialchars($val)."\">$tr</span></td>";
+                      } elseif (in_array($c,['مناصر','تمت الزيارة'])) {
+                        echo '<td>'.($val==1?'✔️':'').'</td>';
+                      } elseif ($c==='الإقامة') {
+                        echo '<td>'.($row['data']['الإقامة']==1?'مغترب':'مقيم').'</td>';
+                      } else {
+                        echo '<td>'.htmlspecialchars($val).'</td>';
+                      }
+                    ?>
+                  <?php endforeach; ?>
+                  <td>
+                    <button type="button" class="done-btn" onclick="openPopup(<?=$row['data']['رقم الناخب']?>)">تعديل / مراجعة</button>
+                    <form method="get" style="display:inline">
+                      <input type="hidden" name="show_family" value="1">
+                      <input type="hidden" name="id" value="<?=$row['data']['رقم الناخب']?>">
+                      <button type="submit" class="family-btn">العائلة 👨‍👩‍👦</button>
+                    </form>
+                  </td>
+                </tr>
+              <?php endif; ?>
+            <?php endforeach; ?>
+          <?php else: ?>
+            <?php foreach($data as $row): ?>
+              <tr data-id="<?=$row['رقم الناخب']?>" class="<?=$row['مناصر']==1?'supporter-row':''?>">
+                <?php foreach($displayCols as $c): ?>
+                  <?php
+                    $val = $row[$c] ?? '';
+                    if ($c==='العنوان') {
+                      $w = preg_split('/\s+/', trim($val));
+                      $tr = htmlspecialchars(implode(' ', array_slice($w,0,5)) . (count($w)>5?'...':''));
+                      echo "<td><span class=\"skn-cell\" data-full=\"".htmlspecialchars($val)."\">$tr</span></td>";
+                    } elseif (in_array($c,['مناصر','تمت الزيارة'])) {
+                      echo '<td>'.($val==1?'✔️':'').'</td>';
+                    } elseif ($c==='الإقامة') {
+                      echo '<td>'.($row['الإقامة']==1?'مغترب':'مقيم').'</td>';
+                    } else {
+                      echo '<td>'.htmlspecialchars($val).'</td>';
+                    }
+                  ?>
+                <?php endforeach; ?>
+                <td>
+                  <button type="button" class="done-btn" onclick="openPopup(<?=$row['رقم الناخب']?>)">تعديل / مراجعة</button>
+                  <form method="get" style="display:inline">
+                    <input type="hidden" name="show_family" value="1">
+                    <input type="hidden" name="id" value="<?=$row['رقم الناخب']?>">
+                    <button type="submit" class="family-btn">العائلة 👨‍👩‍👦</button>
+                  </form>
+                </td>
+              </tr>
+            <?php endforeach; ?>
+          <?php endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </form>
+  <!-- Popup (always present) -->
+  <div id="popup-bg" style="display:none;position:fixed;top:0;left:0;width:100vw;height:100vh;
+       background:rgba(49,100,211,0.1);align-items:center;justify-content:center;z-index:2000;">
+    <form id="popup-edit-box" method="POST" style="background:#fff;border:2.5px solid #3164d3;
+         border-radius:7px;padding:22px;min-width:380px;max-width:460px;position:relative;">
+      <input type="hidden" name="id" id="popup-id">
+      <button id="popup-close" type="button" onclick="closePopup()" 
+        style="position:absolute;top:8px;left:10px;background:none;border:none;font-size:1.6rem;color:#888;cursor:pointer;">
+        &times;
+      </button>
+      <div class="popup-form-header" style="font-size:1.18rem;font-weight:bold;color:#24315c;
+           text-align:center;margin-bottom:16px;border-bottom:1.5px solid #e6e9f2;padding-bottom:8px;">
+        تعديل / مراجعة
+      </div>
+      <div class="popup-form-grid" id="popup-form-grid"></div>
+      <div class="popup-edit-btns" style="margin-top:18px;display:flex;justify-content:center;gap:28px;">
+        <button type="submit" name="popup_submit" 
+          style="min-width:120px;min-height:44px;background:#3164d3;color:#fff;border:2px solid #24315c;
+                 border-radius:2.5px;font-size:1.15em;font-weight:800;cursor:pointer;">
+          حفظ
+        </button>
+        <button type="button" onclick="closePopup()" 
+          style="min-width:120px;min-height:44px;background:#f4f7fa;color:#24315c;border:2px solid #b3bedc;
+                 border-radius:2.5px;font-size:1.15em;font-weight:800;cursor:pointer;">
+          إلغاء
+        </button>
+      </div>
+    </form>
+  </div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
+<script>
+const displayCols     = <?=json_encode($displayCols)?>;
+const searchFields    = <?=json_encode($searchFields)?>;
+const dropdownOptions = <?=json_encode($dropdownOptions)?>;
+const politicalValues = <?=json_encode($politicalValues)?>;
+const roles           = <?=json_encode($roles)?>;
+const dateCols        = <?=json_encode($dateCols)?>;
+
+function openPopup(id) {
+  fetch('?get_row=1&id=' + id)
+    .then(r => r.json())
+    .then(row => {
+      document.getElementById('popup-id').value = id;
+      let html = '';
+      for (let i = 0; i < displayCols.length; i += 3) {
+        html += '<div class="popup-row-3">';
+        html += popupInputHTML(displayCols[i], row[displayCols[i]]);
+        if (displayCols[i + 1]) html += popupInputHTML(displayCols[i + 1], row[displayCols[i + 1]]);
+        if (displayCols[i + 2]) html += popupInputHTML(displayCols[i + 2], row[displayCols[i + 2]]);
+        html += '</div>';
+      }
+      document.getElementById('popup-form-grid').innerHTML = html;
+      document.getElementById('popup-bg').style.display = 'flex';
+    });
+}
+
+function popupInputHTML(col, val) {
+  const v = (val === null || val === '0000-00-00') ? '' : val;
+  let html = '<div class="popup-field">';
+  html += `<label>${col}</label>`;
+
+  if (col === 'ملاحظات مناصر' || col === 'مكان الزيارة') {
+    html += `<textarea name="${col}">${v ? String(v).replace(/</g,"&lt;").replace(/>/g,"&gt;") : ''}</textarea>`;
+  } else if (searchFields.includes(col) || col === 'المرجع') {
+    html += `<input type="text" name="${col}" value="${String(v).replace(/"/g,'&quot;')}">`;
+  } else if (dateCols.includes(col)) {
+    html += `<input type="date" name="${col}" value="${v}">`;
+  } else if (col === 'التوجه السياسي') {
+    html += `<select name="${col}">
+               <option value=""></option>
+               ${politicalValues.map(o => `<option value="${o}"${v===o?' selected':''}>${o}</option>`).join('')}
+             </select>`;
+  } else if (col === 'الدور') {
+    html += `<select name="${col}">
+               <option value=""></option>
+               ${roles.map(o => `<option value="${o}"${v===o?' selected':''}>${o}</option>`).join('')}
+             </select>`;
+  } else if (['مناصر','تمت الزيارة'].includes(col)) {
+    html += `<input type="checkbox" name="${col}" class="popup-checkbox-small" value="1"${v==1?' checked':''}>`;
+  } else if (col === 'الإقامة') {
+    html += `<select name="${col}">
+               <option value="0"${v==='0'?' selected':''}>مقيم</option>
+               <option value="1"${v==='1'?' selected':''}>مغترب</option>
+             </select>`;
+  } else {
+    html += `<select name="${col}">
+               <option value=""></option>
+               ${(dropdownOptions[col]||[]).map(o => `<option value="${o}"${v===o?' selected':''}>${o}</option>`).join('')}
+             </select>`;
+  }
+  html += '</div>';
+  return html;
+}
+
+
+function closePopup() {
+  document.getElementById('popup-bg').style.display = 'none';
+}
+function resetFilters() {
+  window.location.href = "manage_elections.php";
+}
+function exportCSV() {
+  const rows = [...document.querySelectorAll('table tr')]
+    .map(tr => [...tr.cells].map(td => `"${td.innerText.replace(/"/g,'""')}"`).join(','));
+  const blob = new Blob([rows.join('\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'export.csv';
+  a.click();
+}
+
+// Ensure checkboxes for "مناصر" and "تمت الزيارة" always submit a value
+document.addEventListener("DOMContentLoaded", function() {
+  document.body.addEventListener('submit', function(e){
+    if(e.target && e.target.id === 'popup-edit-box'){
+      ['مناصر', 'تمت الزيارة'].forEach(function(name){
+        var checkbox = e.target.querySelector('input[name="'+name+'"]');
+        if (checkbox) {
+          // Remove existing hidden input if any
+          var oldHidden = e.target.querySelector('input[type=hidden][name="'+name+'"]');
+          if (oldHidden) oldHidden.remove();
+          // Add a hidden input with value 0 if not checked
+          if (!checkbox.checked) {
+            var hidden = document.createElement('input');
+            hidden.type = 'hidden';
+            hidden.name = name;
+            hidden.value = '0';
+            e.target.appendChild(hidden);
+          } else {
+            checkbox.value = '1'; // checked
+          }
+        }
+      });
+    }
+  }, true);
+});
+
+// Optionally, update value attribute on toggle for checkboxes (for clarity)
+document.body.addEventListener('change', function(e){
+  if(e.target && e.target.classList.contains('popup-checkbox-small')){
+    e.target.value = e.target.checked ? '1' : '0';
+  }
+});
+
+
+function runSearch(e) {
+  e.preventDefault(); // منع الإرسال العادي
+
+  const form = document.getElementById('filters');
+  const params = new URLSearchParams(new FormData(form)).toString();
+
+  // الرابط المطلوب مع الباراميترات
+  const url = "https://z3rx-907elec.chickenkiller.com/elections/manage_elections.php?" + params;
+
+  // أعد التوجيه إليه
+  window.location.href = url;
+}
+
+</script>
+
+</body>
+</html>
